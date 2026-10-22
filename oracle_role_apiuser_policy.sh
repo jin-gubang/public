@@ -91,14 +91,18 @@ if [ "$type" == "new" ]; then
  \"Allow group 'Default'/'$group_name' to manage instance-family in tenancy\",
  \"Allow group 'Default'/'$group_name' to manage volume-family in tenancy\",
  \"Allow group 'Default'/'$group_name' to manage virtual-network-family in tenancy\",
- \"Allow group 'Default'/'$group_name' to read all-resources in tenancy\"
+ \"Allow group 'Default'/'$group_name' to inspect users in tenancy\",
+ \"Allow group 'Default'/'$group_name' to inspect compartments in tenancy\",
+ \"Allow group 'Default'/'$group_name' to inspect tenancies in tenancy\"
  ]" > statements.json
 else 
  echo "[
  \"Allow group $group_name to manage instance-family in tenancy\",
  \"Allow group $group_name to manage volume-family in tenancy\",
- \"Allow group $group_name to manage virtual-network-family in tenancy\"
- \"Allow group $group_name to read all-resources in tenancy\"
+ \"Allow group $group_name to manage virtual-network-family in tenancy\",
+ \"Allow group $group_name to inspect users in tenancy\",
+ \"Allow group $group_name to inspect compartments in tenancy\",
+ \"Allow group $group_name to inspect tenancies in tenancy\"
  ]" > statements.json
 fi
 # 检查命令执行结果
