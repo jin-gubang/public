@@ -57,15 +57,26 @@ green() { printf '%b%s%b\n' "$C_GREEN" "$1" "$C_RESET"; }
 red()   { printf '%b%s%b\n' "$C_RED" "$1" "$C_RESET"; }
 
 START_TS=$(date +%s)
-total_time() {
-  elapsed=$(( $(date +%s) - START_TS ))
-  if [ "$elapsed" -ge 3600 ]; then
-    printf '%d小时%d分%d秒' $((elapsed/3600)) $((elapsed%3600/60)) $((elapsed%60))
-  elif [ "$elapsed" -ge 60 ]; then
-    printf '%d分%d秒' $((elapsed/60)) $((elapsed%60))
+fmt_dur() {
+  if [ "$1" -ge 3600 ]; then
+    printf '%d小时%d分%d秒' $(($1/3600)) $(($1%3600/60)) $(($1%60))
+  elif [ "$1" -ge 60 ]; then
+    printf '%d分%d秒' $(($1/60)) $(($1%60))
   else
-    printf '%d秒' "$elapsed"
+    printf '%d秒' "$1"
   fi
+}
+total_time() { fmt_dur $(( $(date +%s) - START_TS )); }
+round_time() { fmt_dur $(( $(date +%s) - ROUND_TS )); }
+
+# 等待进度同行刷新（回车覆盖，不刷屏）；非终端时退回逐行输出
+if [ -t 2 ]; then PROGRESS_TTY=1; else PROGRESS_TTY=0; fi
+progress() {
+  if [ "$PROGRESS_TTY" = 1 ]; then printf '\r%s\033[K' "$1" >&2;
+  else echo "$1" >&2; fi
+}
+progress_done() {
+  if [ "$PROGRESS_TTY" = 1 ]; then printf '\r\033[K' >&2; fi
 }
 
 YES=0; DRY=0; GRAB=0; TRIES=1
@@ -337,9 +348,10 @@ try_launch() {
   while kill -0 "$launch_pid" 2>/dev/null; do
     sleep 10; waited=$((waited+10))
     if kill -0 "$launch_pid" 2>/dev/null; then
-      echo "  等待创建结果: 已等 ${waited} 秒..." >&2
+      progress "  等待创建结果: 已等 ${waited} 秒..."
     fi
   done
+  progress_done
   wait "$launch_pid"; rc=$?
   if [ "$rc" != 0 ]; then return $rc; fi
   id=$(cat "$OUT_FILE")
@@ -348,13 +360,14 @@ try_launch() {
   while :; do
     state=$(oci compute instance get --instance-id "$id" \
       --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
-    echo "实例状态: ${state:-未知}（已等 ${waited} 秒）" >&2
+    progress "实例状态: ${state:-未知}（已等 ${waited} 秒）"
     case "$state" in
-      RUNNING) break ;;
+      RUNNING) echo "" >&2; break ;;
       TERMINATED|TERMINATING)
-        echo "实例已终止: $state" >"$ERR_FILE"; return 1 ;;
+        echo "" >&2; echo "实例已终止: $state" >"$ERR_FILE"; return 1 ;;
     esac
     if [ "$waited" -ge 300 ]; then
+      echo "" >&2
       red "等 RUNNING 超过 5 分钟，实例已创建但状态仍是 ${state:-未知}，继续输出信息" >&2
       break
     fi
@@ -368,10 +381,11 @@ try_launch() {
 wait_interval() {
   remain=$INTERVAL
   while [ "$remain" -gt 0 ]; do
-    echo "等待中: ${remain} 秒后第 $((round+1)) 轮重试（Ctrl+C 停止）..."
+    progress "等待中: ${remain} 秒后第 $((round+1)) 轮重试（Ctrl+C 停止）..."
     if [ "$remain" -gt 10 ]; then sleep 10; remain=$((remain-10));
     else sleep "$remain"; remain=0; fi
   done
+  progress_done
 }
 
 ERR_FILE=$(mktemp); OUT_FILE=$(mktemp)
@@ -379,7 +393,7 @@ trap 'rm -f "$ERR_FILE" "$OUT_FILE"' EXIT INT TERM
 INSTANCE_ID=""
 round=0
 while [ -z "$INSTANCE_ID" ]; do
-  round=$((round+1))
+  round=$((round+1)); ROUND_TS=$(date +%s)
   for ad in $ADS; do
     echo "尝试创建: $(blue "$ad")（第 $round 轮，共 $AD_COUNT 个 AD）..."
     if id=$(try_launch "$ad"); then
@@ -388,7 +402,7 @@ while [ -z "$INSTANCE_ID" ]; do
       break
     fi
     if grep -qi 'out of host capacity\|Out of capacity' "$ERR_FILE" "$OUT_FILE"; then
-      red "  $ad 没货（Out of host capacity）"
+      red "  $ad 没货（Out of host capacity，第 $round 轮时长 $(round_time)）"
     else
       red "创建失败，错误如下：" >&2
       printf '%b' "$C_RED" >&2; cat "$ERR_FILE" "$OUT_FILE" >&2; printf '%b' "$C_RESET" >&2
