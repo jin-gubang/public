@@ -3,7 +3,7 @@
 #
 # Cloud Shell 已预装 oci CLI 并以当前用户身份登录，无需 API 密钥配置。
 # 脚本自动完成：查租户/区域/可用域 → 选最新镜像 → 复用或新建网络
-# (VCN+IGW+路由+安全列表+公网子网) → 新生成 SSH 密钥 → 创建 →
+# (VCN+IGW+路由+安全列表+公网子网) → 复用或新生成 SSH 密钥 → 创建 →
 # 等 RUNNING → 输出公网 IP 和 SSH 命令。
 #
 # 用法：
@@ -11,6 +11,7 @@
 #   sh oci-create.sh --yes           # 跳过确认
 #   sh oci-create.sh --dry-run       # 只查不建，看预选结果
 #   sh oci-create.sh --grab          # 没货时轮询所有 AD 重试（默认 60 秒一轮）
+#   sh oci-create.sh --tries 10      # 没货时循环尝试 10 轮，每轮间隔 60 秒（默认 1 轮）
 #   SHAPE=amd sh oci-create.sh       # AMD Micro 免费机
 #   OCPUS=4 MEMORY=24 sh oci-create.sh   # ARM 4C24G（PAYG 免费额度，免费号会超额）
 #
@@ -20,11 +21,13 @@
 #   OCPUS/MEMORY ARM 规格，默认 2 / 12
 #   BOOT_GB      引导卷 GB，默认 50（最小 50）
 #   OS           ubuntu（默认，24.04）/ oracle（Oracle Linux 9）
-#   KEY_FILE     SSH 私钥路径，默认当前目录 id_ed25519；每次运行新生成一对，
-#                文件已存在则自动加时间戳后缀，绝不覆盖；FIPS 环境不支持
-#                ED25519 时自动改生成 RSA 4096（文件名同步改 id_rsa）
+#   KEY_FILE     SSH 私钥路径；默认先找当前目录已有的 id_rsa / id_ed25519
+#                密钥对，有就复用、不生成新的；没有才新生成（FIPS 环境不
+#                支持 ED25519 时自动改生成 RSA 4096，文件名 id_rsa），
+#                绝不覆盖已有文件（重名加时间戳后缀）
+#   NEW_KEY      =1 时不复用已有密钥，强制新生成一对
 #   COMPARTMENT_ID  区间 OCID，默认租户根区间
-#   INTERVAL     --grab 重试间隔秒，默认 60
+#   INTERVAL     --tries/--grab 每轮间隔秒，默认 60
 #
 # 命名与网络默认值（尽量同控制台向导）：
 # - VCN/IGW/子网/实例都不填 display-name，用 Oracle 默认名。
@@ -37,7 +40,7 @@
 #
 # 注意：
 # - Always Free 规格只在主区域免费；脚本检测到当前区域不是主区域会警告。
-# - 私钥生成在运行脚本的当前目录，丢了就登不上新机，创建后请自行备份；
+# - 私钥在运行脚本的当前目录，丢了就登不上新机，创建后请自行备份；
 #   脚本不打印私钥内容，完成后会提示 cat 查看的命令。
 
 set -u
@@ -53,27 +56,43 @@ blue()  { printf '%b%s%b' "$C_BLUE" "$1" "$C_RESET"; }
 green() { printf '%b%s%b\n' "$C_GREEN" "$1" "$C_RESET"; }
 red()   { printf '%b%s%b\n' "$C_RED" "$1" "$C_RESET"; }
 
-YES=0; DRY=0; GRAB=0
-for a in "$@"; do
-  case "$a" in
+YES=0; DRY=0; GRAB=0; TRIES=1
+while [ $# -gt 0 ]; do
+  case "$1" in
     --yes|-y) YES=1 ;;
     --dry-run) DRY=1 ;;
     --grab) GRAB=1 ;;
-    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
-    *) red "未知参数: $a（--yes / --dry-run / --grab）" >&2; exit 2 ;;
+    --tries) shift; TRIES=${1:-} ;;
+    --tries=*) TRIES=${1#--tries=} ;;
+    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
+    *) red "未知参数: $1（--yes / --dry-run / --grab / --tries N）" >&2; exit 2 ;;
   esac
+  shift
 done
+case "$TRIES" in
+  ''|*[!0-9]*|0) red "--tries 需要正整数，如 --tries 10" >&2; exit 2 ;;
+esac
 
 NAME=${NAME:-}
 SHAPE_KIND=${SHAPE:-arm}
 OCPUS=${OCPUS:-2}; MEMORY=${MEMORY:-12}
 BOOT_GB=${BOOT_GB:-50}
 OS_KIND=${OS:-ubuntu}
-KEY_FILE=${KEY_FILE:-./id_ed25519}
 INTERVAL=${INTERVAL:-60}
 
-# 每次新生成密钥，绝不覆盖已有文件：重名就加时间戳后缀
-if [ -e "$KEY_FILE" ] || [ -e "$KEY_FILE.pub" ]; then
+# 已有完整密钥对（私钥+公钥都在）就复用，不生成新的；
+# 只有公钥没有私钥不复用（没私钥登不上）。NEW_KEY=1 强制新生成。
+KEY_REUSE=0
+if [ "${NEW_KEY:-0}" != 1 ]; then
+  if [ -n "${KEY_FILE:-}" ]; then candidates="$KEY_FILE";
+  else candidates="./id_rsa ./id_ed25519"; fi
+  for c in $candidates; do
+    if [ -f "$c" ] && [ -f "$c.pub" ]; then KEY_FILE=$c; KEY_REUSE=1; break; fi
+  done
+fi
+KEY_FILE=${KEY_FILE:-./id_ed25519}
+if [ "$KEY_REUSE" != 1 ] && { [ -e "$KEY_FILE" ] || [ -e "$KEY_FILE.pub" ]; }; then
+  # 新生成绝不覆盖已有文件：重名就加时间戳后缀
   base="$KEY_FILE-$(date +%Y%m%d-%H%M%S)"
   KEY_FILE=$base; n=1
   while [ -e "$KEY_FILE" ] || [ -e "$KEY_FILE.pub" ]; do
@@ -200,7 +219,11 @@ if [ -n "$SUBNET_ID" ]; then
 else
   echo "网络:     无公网子网，将新建 VCN+IGW+路由+子网，Default Security List 追加全开放"
 fi
-echo "SSH 密钥: 将新生成 $KEY_FILE（FIPS 环境自动改 RSA 4096，不覆盖已有文件）"
+if [ "$KEY_REUSE" = 1 ]; then
+  echo "SSH 密钥: 复用已有 $(blue "$KEY_FILE")（不生成新密钥）"
+else
+  echo "SSH 密钥: 将新生成 $KEY_FILE（FIPS 环境自动改 RSA 4096，不覆盖已有文件）"
+fi
 if [ -n "$HOME_REGION" ] && [ -n "${OCI_REGION:-}" ] && [ "$OCI_REGION" != "$HOME_REGION" ]; then
   red "警告: 当前区域不是主区域，Always Free 规格在此区域可能收费！"
 fi
@@ -212,9 +235,11 @@ if [ "$YES" != 1 ]; then
   case "$ans" in y|Y|yes) ;; *) echo "已取消。"; exit 0 ;; esac
 fi
 
-# ---- SSH 密钥（每次新生成一对，放在当前目录）----
+# ---- SSH 密钥（有完整密钥对就复用，没有才新生成一对放当前目录）----
 mkdir -p "$(dirname "$KEY_FILE")"
-if ssh-keygen -t ed25519 -N '' -f "$KEY_FILE" >/dev/null 2>&1; then
+if [ "$KEY_REUSE" = 1 ]; then
+  green "复用已有 SSH 密钥: $KEY_FILE（不生成新密钥）"
+elif ssh-keygen -t ed25519 -N '' -f "$KEY_FILE" >/dev/null 2>&1; then
   green "已生成 SSH 密钥: $KEY_FILE（ED25519，私钥请自行备份）"
 else
   # Cloud Shell 是 FIPS 模式，不允许 ED25519，改 RSA 4096
@@ -281,16 +306,44 @@ try_launch() {
   if [ "$SHAPE_KIND" = arm ]; then
     set -- "$@" --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEMORY}"
   fi
+  set -- "$@" --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" \
+    --assign-public-ip true --boot-volume-size-in-gbs "$BOOT_GB" \
+    --ssh-authorized-keys-file "$KEY_FILE.pub"
   # stdout/stderr 都落文件：oci 的错误不一定走 stderr，只抓一边会丢
   oci compute instance launch "$@" \
-    --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" \
-    --assign-public-ip true --boot-volume-size-in-gbs "$BOOT_GB" \
-    --ssh-authorized-keys-file "$KEY_FILE.pub" \
-    --wait-for-state RUNNING --wait-interval-seconds 10 \
     --query 'data.id' --raw-output >"$OUT_FILE" 2>"$ERR_FILE"
   rc=$?
-  if [ "$rc" = 0 ]; then cat "$OUT_FILE"; fi
-  return $rc
+  if [ "$rc" != 0 ]; then return $rc; fi
+  id=$(cat "$OUT_FILE")
+  # 自己轮询状态，每 10 秒报一次，不静默等待
+  waited=0
+  while :; do
+    state=$(oci compute instance get --instance-id "$id" \
+      --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
+    echo "实例状态: ${state:-未知}（已等 ${waited} 秒）" >&2
+    case "$state" in
+      RUNNING) break ;;
+      TERMINATED|TERMINATING)
+        echo "实例已终止: $state" >"$ERR_FILE"; return 1 ;;
+    esac
+    if [ "$waited" -ge 300 ]; then
+      red "等 RUNNING 超过 5 分钟，实例已创建但状态仍是 ${state:-未知}，继续输出信息" >&2
+      break
+    fi
+    sleep 10; waited=$((waited+10))
+  done
+  printf '%s\n' "$id"
+  return 0
+}
+
+# 轮间等待：每 10 秒报一次还剩多久，不静默
+wait_interval() {
+  remain=$INTERVAL
+  while [ "$remain" -gt 0 ]; do
+    echo "等待中: ${remain} 秒后第 $((round+1)) 轮重试（Ctrl+C 停止）..."
+    if [ "$remain" -gt 10 ]; then sleep 10; remain=$((remain-10));
+    else sleep "$remain"; remain=0; fi
+  done
 }
 
 ERR_FILE=$(mktemp); OUT_FILE=$(mktemp)
@@ -315,11 +368,17 @@ while [ -z "$INSTANCE_ID" ]; do
     fi
   done
   if [ -z "$INSTANCE_ID" ]; then
-    if [ "$GRAB" = 1 ]; then
-      red "全部 AD 没货，${INTERVAL} 秒后重试（Ctrl+C 停止）..."
-      sleep "$INTERVAL"
+    if [ "$GRAB" = 1 ] || [ "$round" -lt "$TRIES" ]; then
+      if [ "$GRAB" = 1 ]; then
+        red "全部 AD 没货（第 $round 轮），${INTERVAL} 秒后重试..."
+      else
+        red "全部 AD 没货（第 $round/$TRIES 轮），${INTERVAL} 秒后重试..."
+      fi
+      wait_interval
     else
-      red "全部 AD 没货。加 --grab 可自动轮询重试。" >&2
+      red "全部 AD 没货（已尝试 $round 轮）。" >&2
+      echo "可循环尝试: sh oci-create.sh --tries 10（每轮间隔 ${INTERVAL} 秒）" >&2
+      echo "或无限轮询: sh oci-create.sh --grab" >&2
       exit 1
     fi
   fi
