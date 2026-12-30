@@ -56,6 +56,18 @@ blue()  { printf '%b%s%b' "$C_BLUE" "$1" "$C_RESET"; }
 green() { printf '%b%s%b\n' "$C_GREEN" "$1" "$C_RESET"; }
 red()   { printf '%b%s%b\n' "$C_RED" "$1" "$C_RESET"; }
 
+START_TS=$(date +%s)
+total_time() {
+  elapsed=$(( $(date +%s) - START_TS ))
+  if [ "$elapsed" -ge 3600 ]; then
+    printf '%d小时%d分%d秒' $((elapsed/3600)) $((elapsed%3600/60)) $((elapsed%60))
+  elif [ "$elapsed" -ge 60 ]; then
+    printf '%d分%d秒' $((elapsed/60)) $((elapsed%60))
+  else
+    printf '%d秒' "$elapsed"
+  fi
+}
+
 YES=0; DRY=0; GRAB=0; TRIES=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -214,6 +226,13 @@ else
 fi
 echo "镜像:     $IMAGE_NAME"
 echo "引导卷:   ${BOOT_GB}GB"
+if [ "$GRAB" = 1 ]; then
+  echo "尝试次数: 无限轮询（--grab，每轮间隔 ${INTERVAL} 秒，Ctrl+C 停止）"
+elif [ "$TRIES" -gt 1 ]; then
+  echo "尝试次数: $TRIES 轮（--tries $TRIES，每轮间隔 ${INTERVAL} 秒）"
+else
+  echo "尝试次数: 1 轮（默认，没货不重试；--tries N 可循环尝试）"
+fi
 if [ -n "$SUBNET_ID" ]; then
   echo "网络:     复用已有公网子网 $SUBNET_ID，并给其关联的安全列表追加全开放"
 else
@@ -309,10 +328,19 @@ try_launch() {
   set -- "$@" --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" \
     --assign-public-ip true --boot-volume-size-in-gbs "$BOOT_GB" \
     --ssh-authorized-keys-file "$KEY_FILE.pub"
-  # stdout/stderr 都落文件：oci 的错误不一定走 stderr，只抓一边会丢
+  # stdout/stderr 都落文件：oci 的错误不一定走 stderr，只抓一边会丢。
+  # 后台跑 + 每 10 秒报一次已等秒数，创建请求本身慢时也不静默。
   oci compute instance launch "$@" \
-    --query 'data.id' --raw-output >"$OUT_FILE" 2>"$ERR_FILE"
-  rc=$?
+    --query 'data.id' --raw-output >"$OUT_FILE" 2>"$ERR_FILE" &
+  launch_pid=$!
+  waited=0
+  while kill -0 "$launch_pid" 2>/dev/null; do
+    sleep 10; waited=$((waited+10))
+    if kill -0 "$launch_pid" 2>/dev/null; then
+      echo "  等待创建结果: 已等 ${waited} 秒..." >&2
+    fi
+  done
+  wait "$launch_pid"; rc=$?
   if [ "$rc" != 0 ]; then return $rc; fi
   id=$(cat "$OUT_FILE")
   # 自己轮询状态，每 10 秒报一次，不静默等待
@@ -364,6 +392,7 @@ while [ -z "$INSTANCE_ID" ]; do
     else
       red "创建失败，错误如下：" >&2
       printf '%b' "$C_RED" >&2; cat "$ERR_FILE" "$OUT_FILE" >&2; printf '%b' "$C_RESET" >&2
+      red "总时长: $(total_time)" >&2
       exit 1
     fi
   done
@@ -376,7 +405,7 @@ while [ -z "$INSTANCE_ID" ]; do
       fi
       wait_interval
     else
-      red "全部 AD 没货（已尝试 $round 轮）。" >&2
+      red "全部 AD 没货（已尝试 $round 轮，总时长 $(total_time)）。" >&2
       echo "可循环尝试: sh oci-create.sh --tries 10（每轮间隔 ${INTERVAL} 秒）" >&2
       echo "或无限轮询: sh oci-create.sh --grab" >&2
       exit 1
@@ -401,4 +430,5 @@ echo "登录用户: $(blue "$LOGIN_USER")"
 echo "SSH:    ssh -i $KEY_FILE $LOGIN_USER@$PUBLIC_IP"
 echo "查看公钥: cat $(blue "$KEY_FILE.pub")"
 echo "查看私钥: cat $(blue "$KEY_FILE")"
+echo "总时长: $(total_time)（尝试 $round 轮）"
 echo "（开机后 cloud-init 还要一两分钟，SSH 连不上稍等再试）"
