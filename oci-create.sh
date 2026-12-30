@@ -21,7 +21,8 @@
 #   BOOT_GB      引导卷 GB，默认 50（最小 50）
 #   OS           ubuntu（默认，24.04）/ oracle（Oracle Linux 9）
 #   KEY_FILE     SSH 私钥路径，默认当前目录 id_ed25519；每次运行新生成一对，
-#                文件已存在则自动加时间戳后缀，绝不覆盖
+#                文件已存在则自动加时间戳后缀，绝不覆盖；FIPS 环境不支持
+#                ED25519 时自动改生成 RSA 4096（文件名同步改 id_rsa）
 #   COMPARTMENT_ID  区间 OCID，默认租户根区间
 #   INTERVAL     --grab 重试间隔秒，默认 60
 #
@@ -187,7 +188,7 @@ if [ -n "$SUBNET_ID" ]; then
 else
   echo "网络:     无公网子网，将新建 VCN+IGW+路由+子网，Default Security List 追加全开放"
 fi
-echo "SSH 密钥: 将新生成 $KEY_FILE（及 $KEY_FILE.pub，不覆盖已有文件）"
+echo "SSH 密钥: 将新生成 $KEY_FILE（FIPS 环境自动改 RSA 4096，不覆盖已有文件）"
 if [ -n "$HOME_REGION" ] && [ -n "${OCI_REGION:-}" ] && [ "$OCI_REGION" != "$HOME_REGION" ]; then
   echo "警告: 当前区域不是主区域，Always Free 规格在此区域可能收费！"
 fi
@@ -201,8 +202,27 @@ fi
 
 # ---- SSH 密钥（每次新生成一对，放在当前目录）----
 mkdir -p "$(dirname "$KEY_FILE")"
-ssh-keygen -t ed25519 -N '' -f "$KEY_FILE" >/dev/null
-echo "已生成 SSH 密钥: $KEY_FILE（私钥请自行备份）"
+if ssh-keygen -t ed25519 -N '' -f "$KEY_FILE" >/dev/null 2>&1; then
+  echo "已生成 SSH 密钥: $KEY_FILE（ED25519，私钥请自行备份）"
+else
+  # Cloud Shell 是 FIPS 模式，不允许 ED25519，改 RSA 4096
+  rm -f "$KEY_FILE" "$KEY_FILE.pub"
+  case "$KEY_FILE" in
+    *id_ed25519*) KEY_FILE=$(printf '%s' "$KEY_FILE" | sed 's/id_ed25519/id_rsa/') ;;
+  esac
+  if [ -e "$KEY_FILE" ] || [ -e "$KEY_FILE.pub" ]; then
+    base="$KEY_FILE-$(date +%Y%m%d-%H%M%S)"
+    KEY_FILE=$base; n=1
+    while [ -e "$KEY_FILE" ] || [ -e "$KEY_FILE.pub" ]; do
+      n=$((n+1)); KEY_FILE="$base-$n"
+    done
+  fi
+  echo "ED25519 不可用（FIPS 模式），改生成 RSA 4096 密钥: $KEY_FILE"
+  ssh-keygen -t rsa -b 4096 -N '' -f "$KEY_FILE" >/dev/null || {
+    echo "SSH 密钥生成失败" >&2; exit 1; }
+  echo "已生成 SSH 密钥: $KEY_FILE（RSA 4096，私钥请自行备份）"
+fi
+[ -f "$KEY_FILE.pub" ] || { echo "SSH 公钥文件不存在: $KEY_FILE.pub" >&2; exit 1; }
 
 # ---- 网络 ----
 if [ -z "$SUBNET_ID" ]; then
