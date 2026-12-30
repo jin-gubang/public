@@ -42,6 +42,17 @@
 
 set -u
 
+# 颜色：蓝色=AD/公网IP/登录用户/公钥/私钥，红色=失败/错误，绿色=成功
+if [ -t 1 ] || [ -t 2 ]; then
+  C_BLUE=$(printf '\033[34m'); C_RED=$(printf '\033[31m')
+  C_GREEN=$(printf '\033[32m'); C_RESET=$(printf '\033[0m')
+else
+  C_BLUE=""; C_RED=""; C_GREEN=""; C_RESET=""
+fi
+blue()  { printf '%b%s%b' "$C_BLUE" "$1" "$C_RESET"; }
+green() { printf '%b%s%b\n' "$C_GREEN" "$1" "$C_RESET"; }
+red()   { printf '%b%s%b\n' "$C_RED" "$1" "$C_RESET"; }
+
 YES=0; DRY=0; GRAB=0
 for a in "$@"; do
   case "$a" in
@@ -49,7 +60,7 @@ for a in "$@"; do
     --dry-run) DRY=1 ;;
     --grab) GRAB=1 ;;
     -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
-    *) echo "未知参数: $a（--yes / --dry-run / --grab）" >&2; exit 2 ;;
+    *) red "未知参数: $a（--yes / --dry-run / --grab）" >&2; exit 2 ;;
   esac
 done
 
@@ -73,16 +84,16 @@ fi
 case "$SHAPE_KIND" in
   arm) SHAPE=VM.Standard.A1.Flex ;;
   amd) SHAPE=VM.Standard.E2.1.Micro ;;
-  *) echo "SHAPE 只能是 arm 或 amd" >&2; exit 2 ;;
+  *) red "SHAPE 只能是 arm 或 amd" >&2; exit 2 ;;
 esac
 case "$OS_KIND" in
   ubuntu) OS_NAME="Canonical Ubuntu"; OS_VER="24.04"; LOGIN_USER=ubuntu ;;
   oracle) OS_NAME="Oracle Linux";     OS_VER="9";     LOGIN_USER=opc ;;
-  *) echo "OS 只能是 ubuntu 或 oracle" >&2; exit 2 ;;
+  *) red "OS 只能是 ubuntu 或 oracle" >&2; exit 2 ;;
 esac
 
-command -v oci >/dev/null 2>&1 || { echo "找不到 oci CLI，请在 Oracle Cloud Shell 里运行" >&2; exit 1; }
-command -v python3 >/dev/null 2>&1 || { echo "需要 python3 解析 JSON" >&2; exit 1; }
+command -v oci >/dev/null 2>&1 || { red "找不到 oci CLI，请在 Oracle Cloud Shell 里运行" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { red "需要 python3 解析 JSON" >&2; exit 1; }
 
 # 从 JSON stdin 取 data.<字段>，字段名可带连字符
 jget() {
@@ -131,9 +142,9 @@ if changed:
     oci network security-list update --security-list-id "$sl_id" --force \
       --ingress-security-rules "$ingress" \
       --egress-security-rules "$egress" >/dev/null
-    echo "安全列表 $sl_id 已追加全开放规则（原有规则保留）"
+    green "安全列表 $sl_id 已追加全开放规则（原有规则保留）"
   else
-    echo "安全列表 $sl_id 已有全开放规则，不重复加"
+    green "安全列表 $sl_id 已有全开放规则，不重复加"
   fi
 }
 
@@ -142,7 +153,7 @@ TENANCY=${OCI_TENANCY:-}
 if [ -z "$TENANCY" ] && [ -f "$HOME/.oci/config" ]; then
   TENANCY=$(sed -n 's/^tenancy[[:space:]]*=[[:space:]]*//p' "$HOME/.oci/config" | head -n1)
 fi
-[ -n "$TENANCY" ] || { echo "拿不到租户 OCID（OCI_TENANCY 为空且 ~/.oci/config 里没有）" >&2; exit 1; }
+[ -n "$TENANCY" ] || { red "拿不到租户 OCID（OCI_TENANCY 为空且 ~/.oci/config 里没有）" >&2; exit 1; }
 COMPARTMENT=${COMPARTMENT_ID:-$TENANCY}
 REGION=${OCI_REGION:-"(oci CLI 默认)"}
 
@@ -153,7 +164,7 @@ HOME_REGION=$(oci iam region-subscription list --tenancy-id "$TENANCY" \
 ADS=$(oci iam availability-domain list -c "$TENANCY" --all \
   --query 'data[].name' --raw-output 2>/dev/null \
   | python3 -c 'import json,sys; [print(x) for x in json.load(sys.stdin)]' 2>/dev/null)
-[ -n "$ADS" ] || { echo "查不到可用域，检查 Cloud Shell 登录状态/权限" >&2; exit 1; }
+[ -n "$ADS" ] || { red "查不到可用域，检查 Cloud Shell 登录状态/权限" >&2; exit 1; }
 
 # ---- 镜像（该规格可用的最新版）----
 IMAGE_ID=$(oci compute image list -c "$COMPARTMENT" \
@@ -164,7 +175,7 @@ IMAGE_NAME=$(oci compute image list -c "$COMPARTMENT" \
   --operating-system "$OS_NAME" --operating-system-version "$OS_VER" \
   --shape "$SHAPE" --sort-by TIMECREATED --sort-order DESC \
   --query 'data[0]."display-name"' --raw-output 2>/dev/null)
-[ -n "$IMAGE_ID" ] && [ "$IMAGE_ID" != "null" ] || { echo "找不到 $OS_NAME $OS_VER / $SHAPE 的镜像" >&2; exit 1; }
+[ -n "$IMAGE_ID" ] && [ "$IMAGE_ID" != "null" ] || { red "找不到 $OS_NAME $OS_VER / $SHAPE 的镜像" >&2; exit 1; }
 
 # ---- 已有公网子网 ----
 SUBNET_ID=$(oci network subnet list -c "$COMPARTMENT" --all \
@@ -175,7 +186,8 @@ SUBNET_ID=$(oci network subnet list -c "$COMPARTMENT" --all \
 echo "=== 预选结果 ==="
 echo "实例名:   ${NAME:-（Oracle 默认名）}"
 echo "区域:     $REGION（主区域: ${HOME_REGION:-未知}）"
-echo "可用域:   $(echo "$ADS" | tr '\n' ' ')"
+AD_COUNT=$(printf '%s\n' "$ADS" | grep -c .)
+echo "可用域:   $(blue "$AD_COUNT 个")（$(blue "$(echo "$ADS" | tr '\n' ' ')")）"
 if [ "$SHAPE_KIND" = arm ]; then
   echo "规格:     $SHAPE  ${OCPUS}C/${MEMORY}G"
 else
@@ -190,7 +202,7 @@ else
 fi
 echo "SSH 密钥: 将新生成 $KEY_FILE（FIPS 环境自动改 RSA 4096，不覆盖已有文件）"
 if [ -n "$HOME_REGION" ] && [ -n "${OCI_REGION:-}" ] && [ "$OCI_REGION" != "$HOME_REGION" ]; then
-  echo "警告: 当前区域不是主区域，Always Free 规格在此区域可能收费！"
+  red "警告: 当前区域不是主区域，Always Free 规格在此区域可能收费！"
 fi
 
 if [ "$DRY" = 1 ]; then echo "--dry-run：只查不建，到此为止。"; exit 0; fi
@@ -203,7 +215,7 @@ fi
 # ---- SSH 密钥（每次新生成一对，放在当前目录）----
 mkdir -p "$(dirname "$KEY_FILE")"
 if ssh-keygen -t ed25519 -N '' -f "$KEY_FILE" >/dev/null 2>&1; then
-  echo "已生成 SSH 密钥: $KEY_FILE（ED25519，私钥请自行备份）"
+  green "已生成 SSH 密钥: $KEY_FILE（ED25519，私钥请自行备份）"
 else
   # Cloud Shell 是 FIPS 模式，不允许 ED25519，改 RSA 4096
   rm -f "$KEY_FILE" "$KEY_FILE.pub"
@@ -219,10 +231,10 @@ else
   fi
   echo "ED25519 不可用（FIPS 模式），改生成 RSA 4096 密钥: $KEY_FILE"
   ssh-keygen -t rsa -b 4096 -N '' -f "$KEY_FILE" >/dev/null || {
-    echo "SSH 密钥生成失败" >&2; exit 1; }
-  echo "已生成 SSH 密钥: $KEY_FILE（RSA 4096，私钥请自行备份）"
+    red "SSH 密钥生成失败" >&2; exit 1; }
+  green "已生成 SSH 密钥: $KEY_FILE（RSA 4096，私钥请自行备份）"
 fi
-[ -f "$KEY_FILE.pub" ] || { echo "SSH 公钥文件不存在: $KEY_FILE.pub" >&2; exit 1; }
+[ -f "$KEY_FILE.pub" ] || { red "SSH 公钥文件不存在: $KEY_FILE.pub" >&2; exit 1; }
 
 # ---- 网络 ----
 if [ -z "$SUBNET_ID" ]; then
@@ -249,7 +261,7 @@ if [ -z "$SUBNET_ID" ]; then
     --cidr-block 10.0.0.0/24 --route-table-id "$RT_ID" \
     --security-list-ids "[\"$SL_ID\"]" \
     --wait-for-state AVAILABLE --query 'data.id' --raw-output)
-  echo "网络建好，子网: $SUBNET_ID"
+  green "网络建好，子网: $SUBNET_ID"
 else
   # 复用已有网络：给子网实际关联的每个安全列表追加全开放
   # （向导建的网络关联的就是 Default Security List，自定义的也一并处理）。
@@ -269,41 +281,45 @@ try_launch() {
   if [ "$SHAPE_KIND" = arm ]; then
     set -- "$@" --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEMORY}"
   fi
+  # stdout/stderr 都落文件：oci 的错误不一定走 stderr，只抓一边会丢
   oci compute instance launch "$@" \
     --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" \
     --assign-public-ip true --boot-volume-size-in-gbs "$BOOT_GB" \
     --ssh-authorized-keys-file "$KEY_FILE.pub" \
     --wait-for-state RUNNING --wait-interval-seconds 10 \
-    --query 'data.id' --raw-output 2>"$ERR_FILE"
+    --query 'data.id' --raw-output >"$OUT_FILE" 2>"$ERR_FILE"
+  rc=$?
+  if [ "$rc" = 0 ]; then cat "$OUT_FILE"; fi
+  return $rc
 }
 
-ERR_FILE=$(mktemp)
-trap 'rm -f "$ERR_FILE"' EXIT INT TERM
+ERR_FILE=$(mktemp); OUT_FILE=$(mktemp)
+trap 'rm -f "$ERR_FILE" "$OUT_FILE"' EXIT INT TERM
 INSTANCE_ID=""
 round=0
 while [ -z "$INSTANCE_ID" ]; do
   round=$((round+1))
   for ad in $ADS; do
-    echo "尝试创建: $ad（第 $round 轮）..."
+    echo "尝试创建: $(blue "$ad")（第 $round 轮，共 $AD_COUNT 个 AD）..."
     if id=$(try_launch "$ad"); then
       INSTANCE_ID=$id
-      echo "创建成功: $INSTANCE_ID"
+      green "创建成功: $INSTANCE_ID"
       break
     fi
-    if grep -qi 'out of host capacity\|Out of capacity' "$ERR_FILE"; then
-      echo "  $ad 没货（Out of host capacity）"
+    if grep -qi 'out of host capacity\|Out of capacity' "$ERR_FILE" "$OUT_FILE"; then
+      red "  $ad 没货（Out of host capacity）"
     else
-      echo "创建失败，错误如下：" >&2
-      cat "$ERR_FILE" >&2
+      red "创建失败，错误如下：" >&2
+      printf '%b' "$C_RED" >&2; cat "$ERR_FILE" "$OUT_FILE" >&2; printf '%b' "$C_RESET" >&2
       exit 1
     fi
   done
   if [ -z "$INSTANCE_ID" ]; then
     if [ "$GRAB" = 1 ]; then
-      echo "全部 AD 没货，${INTERVAL} 秒后重试（Ctrl+C 停止）..."
+      red "全部 AD 没货，${INTERVAL} 秒后重试（Ctrl+C 停止）..."
       sleep "$INTERVAL"
     else
-      echo "全部 AD 没货。加 --grab 可自动轮询重试。" >&2
+      red "全部 AD 没货。加 --grab 可自动轮询重试。" >&2
       exit 1
     fi
   fi
@@ -318,12 +334,12 @@ PUBLIC_IP=$(oci network vnic get --vnic-id "$VNIC_ID" \
   --query 'data."public-ip"' --raw-output)
 
 echo ""
-echo "=== 完成 ==="
+green "=== 完成 ==="
 echo "实例:   ${INSTANCE_NAME:-$NAME}"
 echo "OCID:   $INSTANCE_ID"
-echo "公网IP: $PUBLIC_IP"
-echo "登录用户: $LOGIN_USER"
+echo "公网IP: $(blue "$PUBLIC_IP")"
+echo "登录用户: $(blue "$LOGIN_USER")"
 echo "SSH:    ssh -i $KEY_FILE $LOGIN_USER@$PUBLIC_IP"
-echo "查看公钥: cat $KEY_FILE.pub"
-echo "查看私钥: cat $KEY_FILE"
+echo "查看公钥: cat $(blue "$KEY_FILE.pub")"
+echo "查看私钥: cat $(blue "$KEY_FILE")"
 echo "（开机后 cloud-init 还要一两分钟，SSH 连不上稍等再试）"
