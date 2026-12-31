@@ -8,6 +8,11 @@
 #
 # 用法：
 #   sh oci-instance-resize.sh               # 交互选择、输入目标值和尝试次数
+#   sh oci-instance-resize.sh --cpu 4 --memory 24 --tries 20
+#   sh oci-instance-resize.sh --cpu 2 --memory 12 --tries 20
+#                                           # 目标值/重试次数用参数给，不再逐个问
+#                                           # （也支持 --cpu=4 写法；只给一部分也可以，
+#                                           #   没给的照常交互输入；实例仍数字选择）
 #   sh oci-instance-resize.sh --dry-run     # 只列实例，不修改
 #
 # 可调环境变量：
@@ -49,12 +54,36 @@ wait_line() {
 wait_clear() { [ -t 1 ] && printf '\r\033[K'; }
 
 DRY_RUN=0
-for arg in "$@"; do
-  case "$arg" in
+ARG_CPU=""; ARG_MEM=""; ARG_TRIES=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    *) red "未知参数: $arg（支持 --dry-run）" >&2; exit 1 ;;
+    --cpu)    [ $# -ge 2 ] || { red "错误: --cpu 后面要跟 CPU 目标值，如 --cpu 4" >&2; exit 1; }
+              ARG_CPU=$2; shift ;;
+    --cpu=*)  ARG_CPU=${1#--cpu=} ;;
+    --memory) [ $# -ge 2 ] || { red "错误: --memory 后面要跟内存目标值（GB），如 --memory 24" >&2; exit 1; }
+              ARG_MEM=$2; shift ;;
+    --memory=*) ARG_MEM=${1#--memory=} ;;
+    --tries)  [ $# -ge 2 ] || { red "错误: --tries 后面要跟重试次数，如 --tries 10" >&2; exit 1; }
+              ARG_TRIES=$2; shift ;;
+    --tries=*) ARG_TRIES=${1#--tries=} ;;
+    *) red "未知参数: $1（支持 --cpu N / --memory N / --tries N / --dry-run）" >&2; exit 1 ;;
   esac
+  shift
 done
+# 参数先校验，错了在列实例之前就退出
+for _v in "$ARG_CPU" "$ARG_MEM"; do
+  if [ -n "$_v" ]; then
+    python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if v>0 else 1)" "$_v" 2>/dev/null \
+      || { red "错误: --cpu/--memory 必须是大于 0 的数字，收到: $_v" >&2; exit 1; }
+  fi
+done
+if [ -n "$ARG_TRIES" ]; then
+  case "$ARG_TRIES" in
+    ''|*[!0-9]*) red "错误: --tries 必须是正整数，收到: $ARG_TRIES" >&2; exit 1 ;;
+  esac
+  [ "$ARG_TRIES" -ge 1 ] || { red "错误: --tries 必须 >= 1" >&2; exit 1; }
+fi
 
 command -v oci >/dev/null 2>&1 || { red "找不到 oci 命令，请在 Oracle Cloud Shell 里运行" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { red "找不到 python3" >&2; exit 1; }
@@ -134,10 +163,20 @@ STATE=$(printf '%s' "$LINE" | cut -f5)
 
 echo ""
 echo "已选择: $(blue "$INST_NAME")  当前 CPU $OLD_CPU  内存 ${OLD_MEM}GB  状态 $STATE"
-printf '输入 CPU 目标值（OCPU，如 4）: '
-read -r NEW_CPU
-printf '输入内存目标值（GB，如 24）: '
-read -r NEW_MEM
+if [ -n "$ARG_CPU" ]; then
+  NEW_CPU=$ARG_CPU
+  echo "CPU 目标值: $NEW_CPU（参数 --cpu）"
+else
+  printf '输入 CPU 目标值（OCPU，如 4）: '
+  read -r NEW_CPU
+fi
+if [ -n "$ARG_MEM" ]; then
+  NEW_MEM=$ARG_MEM
+  echo "内存目标值: ${NEW_MEM}GB（参数 --memory）"
+else
+  printf '输入内存目标值（GB，如 24）: '
+  read -r NEW_MEM
+fi
 
 # 校验：正数；与原值完全相同报错
 python3 - "$OLD_CPU" "$OLD_MEM" "$NEW_CPU" "$NEW_MEM" <<'PY'
@@ -158,9 +197,14 @@ PY
 NEW_CPU_JSON=$(python3 -c "v=float('$NEW_CPU'); print(int(v) if v==int(v) else v)")
 NEW_MEM_JSON=$(python3 -c "v=float('$NEW_MEM'); print(int(v) if v==int(v) else v)")
 
-printf '输入尝试次数（没货时重试，默认 1）: '
-read -r TRIES
-[ -n "$TRIES" ] || TRIES=1
+if [ -n "$ARG_TRIES" ]; then
+  TRIES=$ARG_TRIES
+  echo "尝试次数: $TRIES（参数 --tries，间隔 ${INTERVAL} 秒）"
+else
+  printf '输入尝试次数（没货时重试，默认 1）: '
+  read -r TRIES
+  [ -n "$TRIES" ] || TRIES=1
+fi
 case "$TRIES" in
   ''|*[!0-9]*) red "错误: 尝试次数必须是正整数，收到: $TRIES" >&2; exit 1 ;;
 esac
@@ -236,7 +280,7 @@ while [ "$ATTEMPT" -le "$TRIES" ]; do
       ATTEMPT=$((ATTEMPT+1))
       continue
     fi
-    red "全部 $TRIES 次都没货（总时长 $(total_dur)）。可加大尝试次数再跑: sh oci-instance-resize.sh"
+    red "全部 $TRIES 次都没货（总时长 $(total_dur)）。可加大尝试次数再跑: sh oci-instance-resize.sh --cpu $NEW_CPU_JSON --memory $NEW_MEM_JSON --tries 20"
     exit 1
   fi
 
